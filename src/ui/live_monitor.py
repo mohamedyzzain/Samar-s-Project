@@ -433,7 +433,7 @@ class LiveGateMonitor:
             fill=COLOR_TEXT_WHITE,
         )
 
-        controls_hint = "[S] Snapshot  |  [Q] Quit"
+        controls_hint = "[S] Snapshot  |  [O] Open Override  |  [Q] Quit"
         hint_width = int(draw.textlength(controls_hint, font=self._font_info))
         draw.text(
             (max(16, width - hint_width - 16), 44),
@@ -624,6 +624,22 @@ class LiveGateMonitor:
                     saved_path = self.save_snapshot(annotated)
                     snapshot_notice = f"Saved: {saved_path.name}"
                     snapshot_notice_until = self._clock() + 2.0
+                if key in (ord("o"), ord("O")):
+                    override_decision = self.controller.manual_override(
+                        "OPEN",
+                        operator="LiveMonitor",
+                        reason="Operator Manual Override",
+                    )
+                    with self._state_lock:
+                        self._state = MonitorState(
+                            detections=current_state.detections,
+                            plate_bboxes=current_state.plate_bboxes,
+                            decision=override_decision,
+                            status_label="GATE OPEN",
+                            updated_at=self._clock(),
+                        )
+                    snapshot_notice = "Manual Override: GATE OPEN"
+                    snapshot_notice_until = self._clock() + 2.5
 
                 if self._uses_native_gui:
                     try:

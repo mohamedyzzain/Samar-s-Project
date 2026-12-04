@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -12,30 +11,15 @@ import easyocr
 import numpy as np
 import torch
 
-# Standardize Arabic character variants (alef forms, alef maksura, teh marbuta, Persian forms)
-_ARABIC_LETTER_MAP = str.maketrans(
-    {
-        "أ": "ا",
-        "إ": "ا",
-        "آ": "ا",
-        "ٱ": "ا",
-        "ى": "ي",
-        "ی": "ي",
-        "ة": "ه",
-        "ک": "ك",
-    }
+from src.perception.plate_utils import (
+    _ARABIC_INDIC_DIGIT_RE,
+    _ARABIC_LETTER_RE,
+    clean_plate_text,
+    format_plate_parts,
+    is_header_token,
+    is_valid_egyptian_plate,
+    normalize_plate_text,
 )
-
-# Convert Western (0-9) and Eastern Persian numerals to Arabic-Indic numerals (٠-٩)
-_DIGIT_TO_ARABIC_INDIC = str.maketrans(
-    "0123456789۰۱۲۳۴۵۶۷۸۹",
-    "٠١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩",
-)
-
-# Strip Arabic diacritics (tashkeel) and elongation (tatweel)
-_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670\u0640]")
-_ARABIC_LETTER_RE = re.compile(r"[\u0621-\u063a\u0641-\u064a]")
-_ARABIC_INDIC_DIGIT_RE = re.compile(r"[\u0660-\u0669]")
 
 
 class EgyptianPlateReader:
@@ -126,61 +110,96 @@ class EgyptianPlateReader:
     @staticmethod
     def _clean_text(raw_text: str) -> str:
         """Strip diacritics and standardize Arabic letters and Arabic-Indic digits."""
-        cleaned = _DIACRITICS_RE.sub("", raw_text)
-        return cleaned.translate(_ARABIC_LETTER_MAP).translate(_DIGIT_TO_ARABIC_INDIC)
+        return clean_plate_text(raw_text)
 
     @staticmethod
     def _format_plate_parts(letters: Sequence[str], digits: Sequence[str]) -> str:
         """Join space-separated Arabic letters followed by contiguous Arabic-Indic digits."""
-        letters_part = " ".join(letters)
-        digits_part = "".join(digits)
-        return " ".join(part for part in (letters_part, digits_part) if part)
+        return format_plate_parts(letters, digits)
 
     @classmethod
     def normalize_plate_text(cls, raw_text: str) -> str:
         """Normalize raw OCR text to standard Egyptian plate format (e.g. 'ا ب ج ١٢٣')."""
-        if not raw_text:
-            return ""
+        return normalize_plate_text(raw_text)
 
-        cleaned = cls._clean_text(raw_text)
-        letters = _ARABIC_LETTER_RE.findall(cleaned)
-        digits = _ARABIC_INDIC_DIGIT_RE.findall(cleaned)
-        return cls._format_plate_parts(letters, digits)
+    def _parse_ocr_results(
+        self,
+        raw_results: Sequence[Any],
+        img_height: int,
+    ) -> tuple[str | None, float, list[dict[str, Any]]]:
+        """Filter confidence, drop 'مصر' top-banner noise, and sort RTL letters + LTR digits."""
+        candidates: list[dict[str, Any]] = []
+        raw_tokens: list[dict[str, Any]] = []
 
-    def read_plate(self, plate_img: np.ndarray) -> tuple[str | None, float]:
-        """Run OCR on a plate crop, filter noise (< min_confidence), and normalize text."""
-        processed = self.preprocess_plate(plate_img)
-        raw_results: list[Any] = self.reader.readtext(processed, detail=1)
+        for entry in raw_results:
+            bbox, text, conf = entry
+            conf_val = float(conf)
+            cleaned = self._clean_text(str(text))
+            cx = float(sum(pt[0] for pt in bbox)) / len(bbox) if bbox else 0.0
+            cy = float(sum(pt[1] for pt in bbox)) / len(bbox) if bbox else float(img_height) * 0.5
+            is_header = is_header_token(cleaned)
+
+            token_info: dict[str, Any] = {
+                "raw_text": str(text),
+                "cleaned_text": cleaned,
+                "confidence": conf_val,
+                "cx": cx,
+                "cy": cy,
+                "accepted": False,
+                "filter_reason": "",
+            }
+
+            if conf_val < self.min_confidence:
+                token_info["filter_reason"] = f"low_conf (< {self.min_confidence:.2f})"
+                raw_tokens.append(token_info)
+                continue
+
+            if is_header:
+                token_info["filter_reason"] = "egyptian_header_word"
+                raw_tokens.append(token_info)
+                continue
+
+            letters = _ARABIC_LETTER_RE.findall(cleaned)
+            digits = _ARABIC_INDIC_DIGIT_RE.findall(cleaned)
+            if not letters and not digits:
+                token_info["filter_reason"] = "non_alphanumeric_arabic"
+                raw_tokens.append(token_info)
+                continue
+
+            token_info["letters"] = letters
+            token_info["digits"] = digits
+            candidates.append(token_info)
+            raw_tokens.append(token_info)
+
+        if not candidates:
+            return None, 0.0, raw_tokens
+
+        # If there are body tokens below the top 28% strip, drop top-strip-only letter tokens
+        # (protects against misread "مصر" / "EGYPT" banner artifacts)
+        body_tokens = [tok for tok in candidates if tok["cy"] >= img_height * 0.28]
+        if body_tokens:
+            filtered_candidates: list[dict[str, Any]] = []
+            for tok in candidates:
+                if tok["cy"] < img_height * 0.28 and not tok["digits"]:
+                    tok["filter_reason"] = "top_header_strip"
+                    continue
+                filtered_candidates.append(tok)
+            candidates = filtered_candidates if filtered_candidates else body_tokens
 
         letter_boxes: list[tuple[float, list[str]]] = []
         digit_boxes: list[tuple[float, list[str]]] = []
         confs: list[float] = []
 
-        for entry in raw_results:
-            bbox, text, conf = entry
-            conf_val = float(conf)
-            if conf_val < self.min_confidence:
-                continue
-
-            cleaned = self._clean_text(str(text))
-            letters = _ARABIC_LETTER_RE.findall(cleaned)
-            digits = _ARABIC_INDIC_DIGIT_RE.findall(cleaned)
-            if not letters and not digits:
-                continue
-
-            cx = (
-                float(sum(pt[0] for pt in bbox)) / len(bbox)
-                if bbox
-                else 0.0
-            )
-            if letters:
-                letter_boxes.append((cx, letters))
-            if digits:
-                digit_boxes.append((cx, digits))
-            confs.append(conf_val)
+        for tok in candidates:
+            tok["accepted"] = True
+            if tok["letters"]:
+                letter_boxes.append((tok["cx"], tok["letters"]))
+            if tok["digits"]:
+                digit_boxes.append((tok["cx"], tok["digits"]))
+            confs.append(tok["confidence"])
 
         if not confs:
-            return None, 0.0
+            return None, 0.0, raw_tokens
 
         # Egyptian plates place Arabic letters on the right (RTL) and digits on the left (LTR)
         letter_boxes.sort(key=lambda item: item[0], reverse=True)
@@ -190,10 +209,57 @@ class EgyptianPlateReader:
         all_digits = [ch for _, chars in digit_boxes for ch in chars]
         normalized = self._format_plate_parts(all_letters, all_digits)
         if not normalized:
-            return None, 0.0
+            return None, 0.0, raw_tokens
 
         avg_confidence = float(sum(confs) / len(confs))
-        return normalized, avg_confidence
+        return normalized, avg_confidence, raw_tokens
+
+    def read_plate_detailed(self, plate_img: np.ndarray) -> dict[str, Any]:
+        """Run OCR with CLAHE preprocessing and adaptive-threshold fallback, returning diagnostics."""
+        pass1_img = self.preprocess_plate(plate_img, apply_threshold=self.use_adaptive_threshold)
+        raw1: list[Any] = self.reader.readtext(pass1_img, detail=1)
+        plate1, conf1, tokens1 = self._parse_ocr_results(raw1, pass1_img.shape[0])
+
+        best_plate = plate1
+        best_conf = conf1
+        best_tokens = tokens1
+        best_img = pass1_img
+        pass_used = "adaptive_threshold" if self.use_adaptive_threshold else "clahe"
+
+        # Fallback pass if Pass 1 failed or produced an incomplete Egyptian plate
+        if (plate1 is None or not is_valid_egyptian_plate(plate1)) and not self.use_adaptive_threshold:
+            pass2_img = self.preprocess_plate(plate_img, apply_threshold=True)
+            raw2: list[Any] = self.reader.readtext(pass2_img, detail=1)
+            plate2, conf2, tokens2 = self._parse_ocr_results(raw2, pass2_img.shape[0])
+
+            use_pass2 = False
+            if plate2 is not None:
+                if best_plate is None:
+                    use_pass2 = True
+                elif is_valid_egyptian_plate(plate2) and not is_valid_egyptian_plate(best_plate):
+                    use_pass2 = True
+                elif is_valid_egyptian_plate(plate2) and conf2 > best_conf + 0.05:
+                    use_pass2 = True
+
+            if use_pass2:
+                best_plate = plate2
+                best_conf = conf2
+                best_tokens = tokens2
+                best_img = pass2_img
+                pass_used = "adaptive_threshold_fallback"
+
+        return {
+            "plate_text": best_plate,
+            "confidence": float(best_conf),
+            "raw_tokens": best_tokens,
+            "preprocessed_image": best_img,
+            "pass_used": pass_used,
+        }
+
+    def read_plate(self, plate_img: np.ndarray) -> tuple[str | None, float]:
+        """Run OCR on a plate crop, filter noise (< min_confidence), and normalize text."""
+        result = self.read_plate_detailed(plate_img)
+        return result["plate_text"], result["confidence"]
 
 
 if __name__ == "__main__":
@@ -206,7 +272,7 @@ if __name__ == "__main__":
     reader = EgyptianPlateReader()
     print(f"OCR hardware device: {reader.device}")
 
-    samples = ["أ ب ج 123", "سمر4567", "٧٨٩ ح-ب-ى !@#"]
+    samples = ["أ ب ج 123", "مصر أ ب ج 123", "سمر4567", "٧٨٩ ح-ب-ى !@#"]
     for sample in samples:
         print(f"Normalized '{sample}' -> '{reader.normalize_plate_text(sample)}'")
 
@@ -223,4 +289,3 @@ if __name__ == "__main__":
     print(f"Preprocessed shape: {preprocessed.shape}")
     print(f"OCR output: plate_text={plate_text!r}, confidence={confidence:.3f}")
     print("EgyptianPlateReader verification completed without errors.")
-

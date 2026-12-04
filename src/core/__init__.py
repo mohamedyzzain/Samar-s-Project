@@ -5,6 +5,7 @@ from .access_strategy import (
     AccessStrategy,
     EmergencyPriorityStrategy,
     ResidentVerificationStrategy,
+    VisitorPassStrategy,
 )
 from .gate_controller import GateController
 
@@ -14,5 +15,5 @@ __all__ = [
     "EmergencyPriorityStrategy",
     "GateController",
     "ResidentVerificationStrategy",
+    "VisitorPassStrategy",
 ]
-

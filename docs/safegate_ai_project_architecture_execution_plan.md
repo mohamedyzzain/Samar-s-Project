@@ -104,26 +104,25 @@ Samar/
 ## 5. Development Roadmap & Phases
 
 ### Phase 1: Database & Foundation (Completed)
-- [x] Create `DatabaseManager` class using `sqlite3`.
-- [x] Define `Residents` and `Access_Logs` schema.
-- [x] Implement resident check and log insertion methods (`check_and_log_vehicle`).
+- [x] Create `GateRepository` class using thread-safe `sqlite3` (WAL mode + `RLock`).
+- [x] Define `Residents`, `Visitors`, and `Access_Logs` schema with safe column migrations.
+- [x] Implement resident check, visitor pass verification, and log insertion methods (`check_and_log_vehicle`).
 - [x] Implement Egyptian dummy data seeding with Arabic plates (`seed_dummy_data`).
 
-### Phase 2: Perception Layer Development (Current)
-- [ ] Install PyTorch, Ultralytics YOLOv8, OpenCV, and EasyOCR.
-- [ ] Create `perception/detector.py` for real-time bounding box detection.
-- [ ] Implement Egyptian Arabic plate text normalization (mapping Eastern Arabic numerals `١٢٣` and standard Arabic letters).
-- [ ] Build crop & preprocessing methods in OpenCV (contrast adjustment, sharpening).
+### Phase 2: Perception Layer Development (Completed)
+- [x] Install PyTorch, Ultralytics YOLOv8, OpenCV, and EasyOCR (`requirements.txt`).
+- [x] Create `src/perception/detector.py` for Two-Stage YOLOv8 bounding box detection and HSV emergency heuristics.
+- [x] Implement Egyptian Arabic plate text normalization, `"مصر"` header stripping, and Levenshtein fuzzy matching (`src/perception/plate_utils.py`).
+- [x] Build crop & preprocessing methods in OpenCV (`2x` upscaling, bilateral filter, CLAHE, adaptive-threshold fallback).
 
-### Phase 3: Core Orchestration & Strategy Logic
-- [ ] Implement `access_controller.py` combining Perception output with Database validation.
-- [ ] Integrate Zero-Latency Emergency Bypass (detecting ambulance/fire truck visual class).
+### Phase 3: Core Orchestration & Strategy Logic (Completed)
+- [x] Implement `src/core/access_strategy.py` and `src/core/gate_controller.py` combining Perception output with Database validation and latency telemetry.
+- [x] Integrate Zero-Latency Emergency Bypass (`EmergencyPriorityStrategy`) and `VisitorPassStrategy` + `manual_override`.
 
-### Phase 4: User Interface & Admin Dashboard
-- [ ] Build a lightweight Admin GUI (`src/ui/app.py`) for:
-  - Live gate camera feed view.
-  - Adding/removing resident records.
-  - Real-time access log history viewer.
+### Phase 4: User Interface, Admin Dashboard & Verification (Completed)
+- [x] Build the Live OpenCV/Pillow RTL HUD Monitor (`src/ui/live_monitor.py`) with async inference and 5s anti-spam cooldown.
+- [x] Build the Streamlit Admin & AI Explainability Dashboard (`src/ui/app.py`) for live inspection, resident/visitor CRUD, and Plotly analytics.
+- [x] Add automated test suite (`tests/`, 28 tests), benchmark suite (`scripts/evaluate_pipeline.py`), and Graduation Project Documentation (`docs/SafeGate_AI_Graduation_Project_Documentation.md`).
 
 ---
 

@@ -162,9 +162,24 @@ class VehicleDetector:
         class_name: str,
     ) -> bool:
         """Check roof lightbar beacons and ambulance body heuristics inside a vehicle ROI."""
+        return bool(self.evaluate_emergency_details(frame, bbox, class_name)["is_emergency"])
+
+    def evaluate_emergency_details(
+        self,
+        frame: np.ndarray,
+        bbox: Sequence[int],
+        class_name: str,
+    ) -> dict[str, object]:
+        """Compute HSV roof-beacon and white-body ratios with trigger explanation."""
         roi = self.crop_region(frame, bbox)
         if roi.shape[0] < 10 or roi.shape[1] < 10:
-            return False
+            return {
+                "is_emergency": False,
+                "red_ratio": 0.0,
+                "blue_ratio": 0.0,
+                "white_ratio": 0.0,
+                "trigger_reason": "ROI too small",
+            }
 
         roof_height = max(1, int(roi.shape[0] * self.ROOF_BAND_RATIO))
         roof_roi = roi[:roof_height, :]
@@ -190,12 +205,19 @@ class VehicleDetector:
         roof_pixels = float(roof_roi.shape[0] * roof_roi.shape[1])
         red_ratio = float(cv2.countNonZero(red_mask)) / roof_pixels
         blue_ratio = float(cv2.countNonZero(blue_mask)) / roof_pixels
+        white_ratio = 0.0
 
         if (
             red_ratio >= self.DUAL_BEACON_MIN_RATIO
             and blue_ratio >= self.DUAL_BEACON_MIN_RATIO
         ):
-            return True
+            return {
+                "is_emergency": True,
+                "red_ratio": red_ratio,
+                "blue_ratio": blue_ratio,
+                "white_ratio": white_ratio,
+                "trigger_reason": "Dual Red+Blue Roof Lightbar",
+            }
 
         if class_name in {"truck", "bus"} and (
             red_ratio >= self.SINGLE_BEACON_MIN_RATIO
@@ -211,9 +233,21 @@ class VehicleDetector:
                 roi.shape[0] * roi.shape[1]
             )
             if white_ratio >= self.LARGE_VEHICLE_WHITE_MIN_RATIO:
-                return True
+                return {
+                    "is_emergency": True,
+                    "red_ratio": red_ratio,
+                    "blue_ratio": blue_ratio,
+                    "white_ratio": white_ratio,
+                    "trigger_reason": "Large White Vehicle + Beacon",
+                }
 
-        return False
+        return {
+            "is_emergency": False,
+            "red_ratio": red_ratio,
+            "blue_ratio": blue_ratio,
+            "white_ratio": white_ratio,
+            "trigger_reason": "Normal Vehicle Profile",
+        }
 
     @staticmethod
     def _bumper_fallback_bbox(height: int, width: int) -> list[int]:
@@ -317,6 +351,72 @@ class VehicleDetector:
                 return best_bbox
 
         return self._bumper_fallback_bbox(height, width)
+
+    def detect_plate_in_frame(
+        self,
+        frame: np.ndarray,
+        conf_threshold: float | None = None,
+    ) -> tuple[list[int] | None, float]:
+        """Run Stage 2 plate model directly on a full frame (used when Stage 1 finds no vehicles)."""
+        if (
+            frame is None
+            or not isinstance(frame, np.ndarray)
+            or frame.size == 0
+            or frame.ndim < 2
+        ):
+            raise ValueError("frame must be a non-empty NumPy BGR image array.")
+
+        if self.plate_model is None:
+            return None, 0.0
+
+        height, width = frame.shape[:2]
+        threshold = (
+            self.plate_conf_threshold
+            if conf_threshold is None
+            else float(conf_threshold)
+        )
+        results = self.plate_model.predict(
+            source=frame,
+            conf=threshold,
+            device=self.device,
+            verbose=False,
+        )
+
+        candidates: list[tuple[float, int, list[int]]] = []
+        if results and results[0].boxes is not None:
+            result = results[0]
+            names = getattr(result, "names", {}) or {}
+            multi_class = len(names) > 1
+
+            for box in result.boxes:
+                conf_val = float(box.conf.item())
+                if conf_val < threshold:
+                    continue
+
+                if multi_class:
+                    class_id = int(box.cls.item())
+                    label = str(names.get(class_id, "")).strip().lower()
+                    if "plate" not in label:
+                        continue
+
+                px1, py1, px2, py2 = box.xyxy[0].tolist()
+                bbox = [
+                    max(0, min(width, int(round(px1)))),
+                    max(0, min(height, int(round(py1)))),
+                    max(0, min(width, int(round(px2)))),
+                    max(0, min(height, int(round(py2)))),
+                ]
+                if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                    continue
+
+                area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                candidates.append((conf_val, area, bbox))
+
+        if not candidates:
+            return None, 0.0
+
+        best_conf, _, best_bbox = max(candidates, key=lambda item: (item[0], -item[1]))
+        return best_bbox, best_conf
 
     @staticmethod
     def crop_region(

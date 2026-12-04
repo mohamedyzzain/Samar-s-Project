@@ -1,0 +1,113 @@
+{
+  "normalization_benchmark": {
+    "total": 15,
+    "passed": 15,
+    "accuracy_pct": 100.0,
+    "cases": [
+      {
+        "raw": "أ ب ج 123",
+        "expected": "ا ب ج ١٢٣",
+        "actual": "ا ب ج ١٢٣",
+        "passed": true
+      },
+      {
+        "raw": "إ ب ج ١٢٣",
+        "expected": "ا ب ج ١٢٣",
+        "actual": "ا ب ج ١٢٣",
+        "passed": true
+      },
+      {
+        "raw": "آ ب ج 123",
+        "expected": "ا ب ج ١٢٣",
+        "actual": "ا ب ج ١٢٣",
+        "passed": true
+      },
+      {
+        "raw": "مصر أ ب ج 123",
+        "expected": "ا ب ج ١٢٣",
+        "actual": "ا ب ج ١٢٣",
+        "passed": true
+      },
+      {
+        "raw": "ملاكي س م ر 4567",
+        "expected": "س م ر ٤٥٦٧",
+        "actual": "س م ر ٤٥٦٧",
+        "passed": true
+      },
+      {
+        "raw": "ح ب ى 789",
+        "expected": "ح ب ي ٧٨٩",
+        "actual": "ح ب ي ٧٨٩",
+        "passed": true
+      },
+      {
+        "raw": "ح ب ی ۷۸۹",
+        "expected": "ح ب ي ٧٨٩",
+        "actual": "ح ب ي ٧٨٩",
+        "passed": true
+      },
+      {
+        "raw": "ة ك ک 102",
+        "expected": "ه ك ك ١٠٢",
+        "actual": "ه ك ك ١٠٢",
+        "passed": true
+      },
+      {
+        "raw": "سـمـر 4567",
+        "expected": "س م ر ٤٥٦٧",
+        "actual": "س م ر ٤٥٦٧",
+        "passed": true
+      },
+      {
+        "raw": "مَ جُ هْ ٩٩٩",
+        "expected": "م ج ه ٩٩٩",
+        "actual": "م ج ه ٩٩٩",
+        "passed": true
+      },
+      {
+        "raw": "د/هـ/و 5120",
+        "expected": "د ه و ٥١٢٠",
+        "actual": "د ه و ٥١٢٠",
+        "passed": true
+      },
+      {
+        "raw": "EGYPT مصر ق ص ط 841",
+        "expected": "ق ص ط ٨٤١",
+        "actual": "ق ص ط ٨٤١",
+        "passed": true
+      },
+      {
+        "raw": "نقل ن ق ل 2233",
+        "expected": "ن ق ل ٢٢٣٣",
+        "actual": "ن ق ل ٢٢٣٣",
+        "passed": true
+      },
+      {
+        "raw": "شرطه ش ر ط 911",
+        "expected": "ش ر ط ٩١١",
+        "actual": "ش ر ط ٩١١",
+        "passed": true
+      },
+      {
+        "raw": "ر م ض ٠١٢٣",
+        "expected": "ر م ض ٠١٢٣",
+        "actual": "ر م ض ٠١٢٣",
+        "passed": true
+      }
+    ]
+  },
+  "latency_benchmark": {
+    "device": "cpu",
+    "torch_version": "2.9.1+cpu",
+    "cuda_available": false,
+    "stage1_vehicle_yolo_ms": 158.78,
+    "emergency_hsv_heuristic_ms": 0.6,
+    "stage2_plate_yolo_ms": 136.49,
+    "stage3_easyocr_ms": 5596.57,
+    "emergency_bypass_total_ms": 159.38,
+    "full_lpr_total_ms": 5891.85,
+    "emergency_bypass_speedup_x": 36.97,
+    "demo_plate_ocr_text": "ا ب ج ١٢٣",
+    "demo_plate_ocr_conf": 0.7486
+  }
+}
