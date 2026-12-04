@@ -47,6 +47,76 @@ def test_emergency_heuristic_normal_car_returns_false() -> None:
     assert details["is_emergency"] is False
 
 
+def test_emergency_heuristic_police_blue_beacon_triggers() -> None:
+    det = _make_detector_without_weights()
+    frame = np.full((300, 400, 3), 25, dtype=np.uint8)  # Dark police patrol car
+    frame[55:85, 130:270] = (255, 40, 0)  # Blue roof lightbar
+
+    details = det.evaluate_emergency_details(frame, [50, 50, 350, 250], "car")
+    assert details["is_emergency"] is True
+    assert details["emergency_type"] == "Police"
+
+
+def test_emergency_heuristic_fire_truck_red_body_triggers() -> None:
+    det = _make_detector_without_weights()
+    frame = np.full((300, 400, 3), (20, 20, 220), dtype=np.uint8)  # Red fire truck body
+    frame[130:160, 55:345] = (245, 245, 245)  # White reflective stripe
+
+    details = det.evaluate_emergency_details(frame, [50, 50, 350, 250], "truck")
+    assert details["is_emergency"] is True
+    assert details["emergency_type"] == "Fire Truck"
+
+
+def test_emergency_heuristic_egyptian_ambulance_yellow_livery_triggers() -> None:
+    det = _make_detector_without_weights()
+    frame = np.full((300, 400, 3), 245, dtype=np.uint8)  # White ambulance body
+    # Paint yellow stripe in middle body band (0.25H to 0.65H of [50, 50, 350, 250] -> y=100..180)
+    frame[120:155, 60:340] = (0, 220, 240)  # BGR yellow (H~27, S=255, V=240)
+
+    details = det.evaluate_emergency_details(frame, [50, 50, 350, 250], "truck")
+    assert details["is_emergency"] is True
+    assert details["trigger_reason"] == "Egyptian Ambulance Livery (White + Yellow/Blue Band)"
+
+
+def test_emergency_heuristic_egyptian_ambulance_blue_livery_triggers() -> None:
+    det = _make_detector_without_weights()
+    frame = np.full((300, 400, 3), 245, dtype=np.uint8)  # White ambulance body
+    frame[120:155, 60:340] = (230, 80, 10)  # BGR blue stripe in middle body band
+
+    details = det.evaluate_emergency_details(frame, [50, 50, 350, 250], "car")
+    assert details["is_emergency"] is True
+    assert details["trigger_reason"] == "Egyptian Ambulance Livery (White + Yellow/Blue Band)"
+
+
+def test_emergency_heuristic_yellow_taxi_not_white_returns_false() -> None:
+    det = _make_detector_without_weights()
+    frame = np.full((300, 400, 3), 40, dtype=np.uint8)  # Dark body, not white
+    frame[120:155, 60:340] = (0, 220, 240)  # Yellow band
+
+    details = det.evaluate_emergency_details(frame, [50, 50, 350, 250], "car")
+    assert details["is_emergency"] is False
+
+
+def test_emergency_heuristic_police_blue_beacon_triggers() -> None:
+    det = _make_detector_without_weights()
+    frame = np.full((300, 400, 3), 25, dtype=np.uint8)  # Dark police patrol car
+    frame[55:85, 130:270] = (255, 40, 0)  # Blue roof lightbar
+
+    details = det.evaluate_emergency_details(frame, [50, 50, 350, 250], "car")
+    assert details["is_emergency"] is True
+    assert details["emergency_type"] == "Police"
+
+
+def test_emergency_heuristic_fire_truck_red_body_triggers() -> None:
+    det = _make_detector_without_weights()
+    frame = np.full((300, 400, 3), (20, 20, 220), dtype=np.uint8)  # Red fire truck body
+    frame[130:160, 55:345] = (245, 245, 245)  # White reflective stripe
+
+    details = det.evaluate_emergency_details(frame, [50, 50, 350, 250], "truck")
+    assert details["is_emergency"] is True
+    assert details["emergency_type"] == "Fire Truck"
+
+
 def test_bbox_translation_and_bumper_fallback() -> None:
     translated = VehicleDetector.translate_bbox_to_frame(
         [100, 50, 400, 300],
@@ -84,23 +154,34 @@ class _StubDetector:
 
 
 class _StubOCR:
-    def __init__(self, plate_text: str | None = "ا ب ج ١٢٣", conf: float = 0.91) -> None:
+    def __init__(
+        self,
+        plate_text: str | None = "ا ب ج ١٢٣",
+        conf: float = 0.91,
+        is_emergency_text: bool = False,
+    ) -> None:
         self.calls = 0
+        self.received_shapes: list[tuple[int, ...]] = []
         self._plate_text = plate_text
         self._conf = conf
+        self._is_emergency_text = is_emergency_text
 
     def read_plate_detailed(self, plate_img: np.ndarray):
         self.calls += 1
+        self.received_shapes.append(plate_img.shape)
         return {
             "plate_text": self._plate_text,
             "confidence": self._conf,
             "raw_tokens": [],
             "preprocessed_image": plate_img,
             "pass_used": "clahe",
+            "is_emergency_text": self._is_emergency_text,
+            "emergency_keyword": "اسعاف" if self._is_emergency_text else None,
         }
 
     def read_plate(self, plate_img: np.ndarray):
         self.calls += 1
+        self.received_shapes.append(plate_img.shape)
         return self._plate_text, self._conf
 
 
@@ -129,3 +210,31 @@ def test_pipeline_closeup_plate_fallback_when_no_vehicle_detected() -> None:
     assert detailed["stage_path"] == "direct_plate_fallback"
     assert detailed["perception"]["plate_text"] == "س م ر ٤٥٦٧"
     assert ocr.calls == 1
+
+
+def test_pipeline_never_falls_back_to_full_vehicle_crop_on_ocr_none() -> None:
+    det = _StubDetector(
+        [{"class_name": "truck", "confidence": 0.90, "bbox": [10, 10, 210, 210], "is_emergency": False}]
+    )
+    ocr = _StubOCR(plate_text=None, conf=0.0)
+    pipeline = PerceptionPipeline(detector=det, ocr_reader=ocr)
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    detailed = pipeline.analyze_frame_detailed(frame)
+    assert ocr.calls == 1
+    assert ocr.received_shapes == [(100, 200, 3)]  # Strictly plate_crop, never 200x200 vehicle_crop
+    assert detailed["perception"]["plate_text"] is None
+
+
+def test_pipeline_promotes_ocr_emergency_keyword_to_emergency_bypass() -> None:
+    det = _StubDetector(
+        [{"class_name": "truck", "confidence": 0.92, "bbox": [10, 10, 210, 210], "is_emergency": False}]
+    )
+    ocr = _StubOCR(plate_text=None, conf=0.88, is_emergency_text=True)
+    pipeline = PerceptionPipeline(detector=det, ocr_reader=ocr)
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    detailed = pipeline.analyze_frame_detailed(frame)
+    assert detailed["stage_path"] == "emergency_ocr_bypass"
+    assert detailed["perception"]["is_emergency"] is True
+    assert detailed["perception"]["plate_text"] is None

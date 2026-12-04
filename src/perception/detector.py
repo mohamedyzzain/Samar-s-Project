@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "yolov8n.pt"
+DEFAULT_EMERGENCY_MODEL_PATH = PROJECT_ROOT / "models" / "custom_emergency_yolo.pt"
 DEFAULT_PLATE_MODEL_PATH = PROJECT_ROOT / "models" / "egyptian_plate_yolov8n.pt"
 DEFAULT_TEST_IMAGES_DIR = PROJECT_ROOT / "data" / "test_images"
 
@@ -43,26 +44,34 @@ class VehicleDetection(TypedDict):
     confidence: float
     bbox: list[int]
     is_emergency: bool
+    emergency_type: str | None
 
 
 class VehicleDetector:
-    """Detects vehicles and identifies emergency vehicles using YOLOv8."""
+    """Detects vehicles and identifies emergency vehicles (Ambulance, Police, Fire Truck)."""
 
     ROOF_BAND_RATIO = 0.30
-    DUAL_BEACON_MIN_RATIO = 0.015
+    DUAL_BEACON_MIN_RATIO = 0.010
     LARGE_VEHICLE_WHITE_MIN_RATIO = 0.35
-    SINGLE_BEACON_MIN_RATIO = 0.035
+    SINGLE_BEACON_MIN_RATIO = 0.018
+    BODY_BAND_START_RATIO = 0.25
+    BODY_BAND_END_RATIO = 0.65
+    LIVERY_WHITE_MIN_RATIO = 0.30
+    LIVERY_YELLOW_MIN_RATIO = 0.025
+    LIVERY_BLUE_MIN_RATIO = 0.025
+    FIRE_TRUCK_RED_MIN_RATIO = 0.28
 
     def __init__(
         self,
         model_path: str | Path = DEFAULT_MODEL_PATH,
         plate_model_path: str | Path = DEFAULT_PLATE_MODEL_PATH,
+        emergency_model_path: str | Path = DEFAULT_EMERGENCY_MODEL_PATH,
         conf_threshold: float = 0.25,
         plate_conf_threshold: float = 0.45,
         device: str | None = None,
         enable_emergency_heuristic: bool = True,
     ) -> None:
-        """Load vehicle and custom plate YOLO models and select CUDA GPU when available."""
+        """Load vehicle, optional emergency, and custom plate YOLO models."""
         self.device = (
             device
             if device is not None
@@ -78,6 +87,13 @@ class VehicleDetector:
 
         self.model = YOLO(str(self.model_path))
         self.model.to(self.device)
+
+        self.emergency_model_path = Path(emergency_model_path)
+        if self.emergency_model_path.is_file():
+            self.emergency_model: YOLO | None = YOLO(str(self.emergency_model_path))
+            self.emergency_model.to(self.device)
+        else:
+            self.emergency_model = None
 
         self.plate_model_path = Path(plate_model_path)
         if self.plate_model_path.is_file():
@@ -134,10 +150,13 @@ class VehicleDetector:
                 continue
 
             is_emergency = class_name in EMERGENCY_CLASSES
+            emergency_type: str | None = (
+                self._label_to_emergency_type(class_name) if is_emergency else None
+            )
             if not is_emergency and self.enable_emergency_heuristic:
-                is_emergency = self._evaluate_emergency_heuristic(
-                    frame, bbox, class_name
-                )
+                em_details = self.evaluate_emergency_details(frame, bbox, class_name)
+                is_emergency = bool(em_details["is_emergency"])
+                emergency_type = em_details.get("emergency_type")  # type: ignore[assignment]
 
             detections.append(
                 {
@@ -145,8 +164,43 @@ class VehicleDetector:
                     "confidence": confidence,
                     "bbox": bbox,
                     "is_emergency": is_emergency,
+                    "emergency_type": emergency_type,
                 }
             )
+
+        # Merge detections from optional fine-tuned emergency YOLO model if present
+        if getattr(self, "emergency_model", None) is not None:
+            em_results = self.emergency_model.predict(
+                source=frame,
+                conf=self.conf_threshold,
+                device=self.device,
+                verbose=False,
+            )
+            if em_results and em_results[0].boxes is not None:
+                em_res = em_results[0]
+                for box in em_res.boxes:
+                    cid = int(box.cls.item())
+                    cname = str(em_res.names[cid]).strip().lower()
+                    if cname not in EMERGENCY_CLASSES:
+                        continue
+                    ex1, ey1, ex2, ey2 = box.xyxy[0].tolist()
+                    ebbox = [
+                        max(0, min(width, int(round(ex1)))),
+                        max(0, min(height, int(round(ey1)))),
+                        max(0, min(width, int(round(ex2)))),
+                        max(0, min(height, int(round(ey2)))),
+                    ]
+                    if ebbox[2] <= ebbox[0] or ebbox[3] <= ebbox[1]:
+                        continue
+                    detections.append(
+                        {
+                            "class_name": cname,
+                            "confidence": float(box.conf.item()),
+                            "bbox": ebbox,
+                            "is_emergency": True,
+                            "emergency_type": self._label_to_emergency_type(cname),
+                        }
+                    )
 
         # Prioritize emergency vehicles first, then higher confidence detections
         detections.sort(
@@ -154,6 +208,18 @@ class VehicleDetector:
             reverse=True,
         )
         return detections
+
+    @staticmethod
+    def _label_to_emergency_type(class_name: str) -> str:
+        """Map an emergency class label to a human-readable emergency vehicle category."""
+        low = class_name.lower()
+        if "ambulance" in low:
+            return "Ambulance"
+        if "fire" in low:
+            return "Fire Truck"
+        if "police" in low:
+            return "Police"
+        return "Emergency Vehicle"
 
     def _evaluate_emergency_heuristic(
         self,
@@ -170,14 +236,18 @@ class VehicleDetector:
         bbox: Sequence[int],
         class_name: str,
     ) -> dict[str, object]:
-        """Compute HSV roof-beacon and white-body ratios with trigger explanation."""
+        """Compute HSV roof-beacon, ambulance livery, police & fire-truck heuristics."""
         roi = self.crop_region(frame, bbox)
         if roi.shape[0] < 10 or roi.shape[1] < 10:
             return {
                 "is_emergency": False,
+                "emergency_type": None,
                 "red_ratio": 0.0,
                 "blue_ratio": 0.0,
                 "white_ratio": 0.0,
+                "yellow_ratio": 0.0,
+                "body_blue_ratio": 0.0,
+                "red_body_ratio": 0.0,
                 "trigger_reason": "ROI too small",
             }
 
@@ -187,67 +257,131 @@ class VehicleDetector:
 
         red_lower = cv2.inRange(
             roof_hsv,
-            np.array([0, 160, 180], dtype=np.uint8),
+            np.array([0, 120, 140], dtype=np.uint8),
             np.array([10, 255, 255], dtype=np.uint8),
         )
         red_upper = cv2.inRange(
             roof_hsv,
-            np.array([170, 160, 180], dtype=np.uint8),
+            np.array([170, 120, 140], dtype=np.uint8),
             np.array([180, 255, 255], dtype=np.uint8),
         )
         red_mask = cv2.bitwise_or(red_lower, red_upper)
         blue_mask = cv2.inRange(
             roof_hsv,
-            np.array([100, 160, 180], dtype=np.uint8),
+            np.array([95, 120, 140], dtype=np.uint8),
             np.array([130, 255, 255], dtype=np.uint8),
         )
 
         roof_pixels = float(roof_roi.shape[0] * roof_roi.shape[1])
         red_ratio = float(cv2.countNonZero(red_mask)) / roof_pixels
         blue_ratio = float(cv2.countNonZero(blue_mask)) / roof_pixels
-        white_ratio = 0.0
 
+        roi_hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        roi_pixels = float(roi.shape[0] * roi.shape[1])
+        white_mask = cv2.inRange(
+            roi_hsv,
+            np.array([0, 0, 190], dtype=np.uint8),
+            np.array([180, 45, 255], dtype=np.uint8),
+        )
+        black_mask = cv2.inRange(
+            roi_hsv,
+            np.array([0, 0, 0], dtype=np.uint8),
+            np.array([180, 255, 55], dtype=np.uint8),
+        )
+        body_red_lower = cv2.inRange(
+            roi_hsv,
+            np.array([0, 130, 120], dtype=np.uint8),
+            np.array([10, 255, 255], dtype=np.uint8),
+        )
+        body_red_upper = cv2.inRange(
+            roi_hsv,
+            np.array([170, 130, 120], dtype=np.uint8),
+            np.array([180, 255, 255], dtype=np.uint8),
+        )
+        white_ratio = float(cv2.countNonZero(white_mask)) / roi_pixels
+        black_ratio = float(cv2.countNonZero(black_mask)) / roi_pixels
+        red_body_ratio = float(
+            cv2.countNonZero(cv2.bitwise_or(body_red_lower, body_red_upper))
+        ) / roi_pixels
+
+        body_y1 = int(roi.shape[0] * self.BODY_BAND_START_RATIO)
+        body_y2 = max(body_y1 + 1, int(roi.shape[0] * self.BODY_BAND_END_RATIO))
+        body_hsv = roi_hsv[body_y1:body_y2, :]
+        body_pixels = float(body_hsv.shape[0] * body_hsv.shape[1])
+
+        yellow_mask = cv2.inRange(
+            body_hsv,
+            np.array([18, 130, 150], dtype=np.uint8),
+            np.array([35, 255, 255], dtype=np.uint8),
+        )
+        body_blue_mask = cv2.inRange(
+            body_hsv,
+            np.array([95, 130, 140], dtype=np.uint8),
+            np.array([130, 255, 255], dtype=np.uint8),
+        )
+        yellow_ratio = float(cv2.countNonZero(yellow_mask)) / body_pixels
+        body_blue_ratio = float(cv2.countNonZero(body_blue_mask)) / body_pixels
+
+        def _result(is_em: bool, em_type: str | None, reason: str) -> dict[str, object]:
+            return {
+                "is_emergency": is_em,
+                "emergency_type": em_type,
+                "red_ratio": red_ratio,
+                "blue_ratio": blue_ratio,
+                "white_ratio": white_ratio,
+                "yellow_ratio": yellow_ratio,
+                "body_blue_ratio": body_blue_ratio,
+                "red_body_ratio": red_body_ratio,
+                "trigger_reason": reason,
+            }
+
+        # 1. Dual Red+Blue Roof Lightbar (Police / Ambulance / Fire)
         if (
             red_ratio >= self.DUAL_BEACON_MIN_RATIO
             and blue_ratio >= self.DUAL_BEACON_MIN_RATIO
         ):
-            return {
-                "is_emergency": True,
-                "red_ratio": red_ratio,
-                "blue_ratio": blue_ratio,
-                "white_ratio": white_ratio,
-                "trigger_reason": "Dual Red+Blue Roof Lightbar",
-            }
+            em_type = "Ambulance" if white_ratio >= 0.35 else "Police / Emergency"
+            return _result(True, em_type, "Dual Red+Blue Roof Lightbar")
 
+        # 2. Large White Vehicle + Single Beacon (Ambulance / Rescue)
         if class_name in {"truck", "bus"} and (
             red_ratio >= self.SINGLE_BEACON_MIN_RATIO
             or blue_ratio >= self.SINGLE_BEACON_MIN_RATIO
         ):
-            roi_hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            white_mask = cv2.inRange(
-                roi_hsv,
-                np.array([0, 0, 190], dtype=np.uint8),
-                np.array([180, 45, 255], dtype=np.uint8),
-            )
-            white_ratio = float(cv2.countNonZero(white_mask)) / float(
-                roi.shape[0] * roi.shape[1]
-            )
             if white_ratio >= self.LARGE_VEHICLE_WHITE_MIN_RATIO:
-                return {
-                    "is_emergency": True,
-                    "red_ratio": red_ratio,
-                    "blue_ratio": blue_ratio,
-                    "white_ratio": white_ratio,
-                    "trigger_reason": "Large White Vehicle + Beacon",
-                }
+                return _result(True, "Ambulance", "Large White Vehicle + Beacon")
 
-        return {
-            "is_emergency": False,
-            "red_ratio": red_ratio,
-            "blue_ratio": blue_ratio,
-            "white_ratio": white_ratio,
-            "trigger_reason": "Normal Vehicle Profile",
-        }
+        # 3. Fire Truck: predominantly red truck/bus with beacon or reflective white/yellow stripe
+        if class_name in {"truck", "bus"} and red_body_ratio >= self.FIRE_TRUCK_RED_MIN_RATIO:
+            if (
+                red_ratio >= self.DUAL_BEACON_MIN_RATIO
+                or blue_ratio >= self.DUAL_BEACON_MIN_RATIO
+                or white_ratio >= 0.08
+                or yellow_ratio >= 0.03
+            ):
+                return _result(True, "Fire Truck", "Fire Truck Red Body + Beacon/Stripe")
+
+        # 4. Egyptian Ambulance livery on middle body band (0.25H to 0.65H)
+        if class_name in {"truck", "bus", "car"} and white_ratio >= self.LIVERY_WHITE_MIN_RATIO:
+            if (
+                yellow_ratio >= self.LIVERY_YELLOW_MIN_RATIO
+                or body_blue_ratio >= self.LIVERY_BLUE_MIN_RATIO
+            ):
+                return _result(
+                    True,
+                    "Ambulance",
+                    "Egyptian Ambulance Livery (White + Yellow/Blue Band)",
+                )
+
+        # 5. Police Car: blue/red roof beacon on white or black/white two-tone patrol vehicle
+        if class_name in {"car", "truck", "bus"} and (
+            blue_ratio >= self.SINGLE_BEACON_MIN_RATIO
+            or red_ratio >= self.SINGLE_BEACON_MIN_RATIO
+        ):
+            if white_ratio >= 0.25 or black_ratio >= 0.25:
+                return _result(True, "Police", "Police Lightbar + Patrol Livery")
+
+        return _result(False, None, "Normal Vehicle Profile")
 
     @staticmethod
     def _bumper_fallback_bbox(height: int, width: int) -> list[int]:

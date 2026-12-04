@@ -15,6 +15,7 @@ from src.perception.plate_utils import (
     _ARABIC_INDIC_DIGIT_RE,
     _ARABIC_LETTER_RE,
     clean_plate_text,
+    detect_emergency_keyword,
     format_plate_parts,
     is_header_token,
     is_valid_egyptian_plate,
@@ -29,7 +30,7 @@ class EgyptianPlateReader:
         self,
         languages: Sequence[str] = ("ar",),
         gpu: bool = True,
-        min_confidence: float = 0.4,
+        min_confidence: float = 0.20,
         use_adaptive_threshold: bool = False,
     ) -> None:
         """Initialize EasyOCR with GPU when CUDA is available, falling back to CPU."""
@@ -55,8 +56,9 @@ class EgyptianPlateReader:
         self,
         plate_img: np.ndarray,
         apply_threshold: bool | None = None,
+        mode: str | None = None,
     ) -> np.ndarray:
-        """Enhance plate contrast and clarity with grayscale, bilateral filtering, and CLAHE."""
+        """Upscale small crops to >=96px (LANCZOS4), denoise, CLAHE, and optionally threshold."""
         if (
             plate_img is None
             or not isinstance(plate_img, np.ndarray)
@@ -76,27 +78,31 @@ class EgyptianPlateReader:
         else:
             raise ValueError("Unsupported channel count in plate_img.")
 
-        # Upscale small crops so Arabic dots and diacritical features remain legible
-        if gray.shape[0] < 64:
+        # Upscale small crops to at least 96px height so Arabic dots and glyphs stay crisp
+        if gray.shape[0] < 96:
+            scale = 96.0 / float(gray.shape[0])
+            new_w = max(1, int(round(gray.shape[1] * scale)))
             gray = cv2.resize(
                 gray,
-                None,
-                fx=2.0,
-                fy=2.0,
-                interpolation=cv2.INTER_CUBIC,
+                (new_w, 96),
+                interpolation=cv2.INTER_LANCZOS4,
             )
 
         denoised = cv2.bilateralFilter(gray, d=9, sigmaColor=75, sigmaSpace=75)
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         enhanced = clahe.apply(denoised)
 
-        do_threshold = (
-            self.use_adaptive_threshold
-            if apply_threshold is None
-            else apply_threshold
-        )
-        if do_threshold:
-            return cv2.adaptiveThreshold(
+        resolved_mode = mode
+        if resolved_mode is None:
+            do_threshold = (
+                self.use_adaptive_threshold
+                if apply_threshold is None
+                else apply_threshold
+            )
+            resolved_mode = "adaptive" if do_threshold else "clahe"
+
+        if resolved_mode == "adaptive":
+            out = cv2.adaptiveThreshold(
                 enhanced,
                 255,
                 cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
@@ -104,8 +110,22 @@ class EgyptianPlateReader:
                 15,
                 5,
             )
+        elif resolved_mode == "otsu_unsharp":
+            blurred = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=1.5)
+            sharpened = cv2.addWeighted(enhanced, 1.6, blurred, -0.6, 0)
+            _, out = cv2.threshold(
+                sharpened,
+                0,
+                255,
+                cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+            )
+        else:
+            out = enhanced
 
-        return enhanced
+        # Add white margin so CRAFT text detector cleanly isolates edge characters
+        return cv2.copyMakeBorder(
+            out, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255
+        )
 
     @staticmethod
     def _clean_text(raw_text: str) -> str:
@@ -126,10 +146,12 @@ class EgyptianPlateReader:
         self,
         raw_results: Sequence[Any],
         img_height: int,
-    ) -> tuple[str | None, float, list[dict[str, Any]]]:
-        """Filter confidence, drop 'مصر' top-banner noise, and sort RTL letters + LTR digits."""
+    ) -> tuple[str | None, float, list[dict[str, Any]], str | None]:
+        """Filter confidence, flag emergency markings, drop 'مصر' noise, and sort RTL+LTR."""
         candidates: list[dict[str, Any]] = []
         raw_tokens: list[dict[str, Any]] = []
+        emergency_keyword: str | None = None
+        emergency_conf: float = 0.0
 
         for entry in raw_results:
             bbox, text, conf = entry
@@ -154,6 +176,15 @@ class EgyptianPlateReader:
                 raw_tokens.append(token_info)
                 continue
 
+            matched_em = detect_emergency_keyword(str(text))
+            if matched_em is not None:
+                emergency_keyword = matched_em
+                emergency_conf = max(emergency_conf, conf_val)
+                token_info["accepted"] = True
+                token_info["filter_reason"] = f"emergency_keyword ({matched_em})"
+                raw_tokens.append(token_info)
+                continue
+
             if is_header:
                 token_info["filter_reason"] = "egyptian_header_word"
                 raw_tokens.append(token_info)
@@ -171,8 +202,11 @@ class EgyptianPlateReader:
             candidates.append(token_info)
             raw_tokens.append(token_info)
 
+        if emergency_keyword is not None:
+            return None, float(emergency_conf), raw_tokens, emergency_keyword
+
         if not candidates:
-            return None, 0.0, raw_tokens
+            return None, 0.0, raw_tokens, None
 
         # If there are body tokens below the top 28% strip, drop top-strip-only letter tokens
         # (protects against misread "مصر" / "EGYPT" banner artifacts)
@@ -199,7 +233,7 @@ class EgyptianPlateReader:
             confs.append(tok["confidence"])
 
         if not confs:
-            return None, 0.0, raw_tokens
+            return None, 0.0, raw_tokens, None
 
         # Egyptian plates place Arabic letters on the right (RTL) and digits on the left (LTR)
         letter_boxes.sort(key=lambda item: item[0], reverse=True)
@@ -209,44 +243,90 @@ class EgyptianPlateReader:
         all_digits = [ch for _, chars in digit_boxes for ch in chars]
         normalized = self._format_plate_parts(all_letters, all_digits)
         if not normalized:
-            return None, 0.0, raw_tokens
+            return None, 0.0, raw_tokens, None
 
         avg_confidence = float(sum(confs) / len(confs))
-        return normalized, avg_confidence, raw_tokens
+        return normalized, avg_confidence, raw_tokens, None
+
+    def _should_adopt_pass(
+        self,
+        best_plate: str | None,
+        best_conf: float,
+        cand_plate: str | None,
+        cand_conf: float,
+    ) -> bool:
+        """Select candidate pass when it recovers or improves a valid Egyptian plate."""
+        if cand_plate is None:
+            return False
+        if best_plate is None:
+            return True
+        if is_valid_egyptian_plate(cand_plate) and not is_valid_egyptian_plate(best_plate):
+            return True
+        if is_valid_egyptian_plate(cand_plate) and cand_conf > best_conf + 0.05:
+            return True
+        return False
+
+    def _call_reader(self, img: np.ndarray) -> list[Any]:
+        """Invoke EasyOCR with tuned CRAFT thresholds (falling back for minimal stubs)."""
+        try:
+            return self.reader.readtext(
+                img,
+                detail=1,
+                text_threshold=0.5,
+                low_text=0.3,
+                min_size=10,
+            )
+        except TypeError:
+            return self.reader.readtext(img, detail=1)
 
     def read_plate_detailed(self, plate_img: np.ndarray) -> dict[str, Any]:
-        """Run OCR with CLAHE preprocessing and adaptive-threshold fallback, returning diagnostics."""
-        pass1_img = self.preprocess_plate(plate_img, apply_threshold=self.use_adaptive_threshold)
-        raw1: list[Any] = self.reader.readtext(pass1_img, detail=1)
-        plate1, conf1, tokens1 = self._parse_ocr_results(raw1, pass1_img.shape[0])
+        """Run OCR strictly on plate_img across CLAHE, adaptive threshold, Otsu+unsharp, and body-only passes."""
+        pass1_mode = "adaptive" if self.use_adaptive_threshold else "clahe"
+        pass1_img = self.preprocess_plate(plate_img, mode=pass1_mode)
+        raw1: list[Any] = self._call_reader(pass1_img)
+        plate1, conf1, tokens1, em1 = self._parse_ocr_results(raw1, pass1_img.shape[0])
 
         best_plate = plate1
         best_conf = conf1
         best_tokens = tokens1
         best_img = pass1_img
         pass_used = "adaptive_threshold" if self.use_adaptive_threshold else "clahe"
+        emergency_kw = em1
 
-        # Fallback pass if Pass 1 failed or produced an incomplete Egyptian plate
-        if (plate1 is None or not is_valid_egyptian_plate(plate1)) and not self.use_adaptive_threshold:
-            pass2_img = self.preprocess_plate(plate_img, apply_threshold=True)
-            raw2: list[Any] = self.reader.readtext(pass2_img, detail=1)
-            plate2, conf2, tokens2 = self._parse_ocr_results(raw2, pass2_img.shape[0])
+        if emergency_kw is None and (best_plate is None or not is_valid_egyptian_plate(best_plate)):
+            fallback_passes: list[tuple[np.ndarray, str, str]] = []
+            if not self.use_adaptive_threshold:
+                fallback_passes.append((plate_img, "adaptive", "adaptive_threshold_fallback"))
+            fallback_passes.append((plate_img, "otsu_unsharp", "otsu_unsharp_fallback"))
 
-            use_pass2 = False
-            if plate2 is not None:
-                if best_plate is None:
-                    use_pass2 = True
-                elif is_valid_egyptian_plate(plate2) and not is_valid_egyptian_plate(best_plate):
-                    use_pass2 = True
-                elif is_valid_egyptian_plate(plate2) and conf2 > best_conf + 0.05:
-                    use_pass2 = True
+            # Pass 4: crop out top 28% EGYPT/مصر header strip when plate height allows
+            if plate_img.shape[0] >= 40:
+                body_start = int(plate_img.shape[0] * 0.28)
+                body_crop = np.ascontiguousarray(plate_img[body_start:, :].copy())
+                fallback_passes.append((body_crop, "clahe", "lower_body_clahe_fallback"))
 
-            if use_pass2:
-                best_plate = plate2
-                best_conf = conf2
-                best_tokens = tokens2
-                best_img = pass2_img
-                pass_used = "adaptive_threshold_fallback"
+            for src_img, mode_name, pass_label in fallback_passes:
+                cand_img = self.preprocess_plate(src_img, mode=mode_name)
+                cand_raw: list[Any] = self._call_reader(cand_img)
+                cand_plate, cand_conf, cand_tokens, cand_em = self._parse_ocr_results(
+                    cand_raw, cand_img.shape[0]
+                )
+                if cand_em is not None:
+                    emergency_kw = cand_em
+                    best_plate = None
+                    best_conf = cand_conf
+                    best_tokens = cand_tokens
+                    best_img = cand_img
+                    pass_used = pass_label
+                    break
+                if self._should_adopt_pass(best_plate, best_conf, cand_plate, cand_conf):
+                    best_plate = cand_plate
+                    best_conf = cand_conf
+                    best_tokens = cand_tokens
+                    best_img = cand_img
+                    pass_used = pass_label
+                if best_plate is not None and is_valid_egyptian_plate(best_plate):
+                    break
 
         return {
             "plate_text": best_plate,
@@ -254,6 +334,8 @@ class EgyptianPlateReader:
             "raw_tokens": best_tokens,
             "preprocessed_image": best_img,
             "pass_used": pass_used,
+            "is_emergency_text": emergency_kw is not None,
+            "emergency_keyword": emergency_kw,
         }
 
     def read_plate(self, plate_img: np.ndarray) -> tuple[str | None, float]:

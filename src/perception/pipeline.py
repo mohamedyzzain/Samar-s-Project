@@ -130,6 +130,28 @@ class PerceptionPipeline:
                 ocr_detail = self._run_ocr_detailed(plate_crop)
                 stage3_ms = (time.perf_counter() - t3_start) * 1000.0
                 total_ms = (time.perf_counter() - t_total_start) * 1000.0
+                if ocr_detail.get("is_emergency_text"):
+                    return {
+                        "perception": {
+                            "is_emergency": True,
+                            "plate_text": None,
+                            "confidence": float(ocr_detail.get("confidence", 0.0)),
+                        },
+                        "detections": [],
+                        "emergency_details": None,
+                        "plate_bboxes": plate_bboxes,
+                        "plate_crop": plate_crop,
+                        "preprocessed_plate": ocr_detail.get("preprocessed_image"),
+                        "raw_ocr_tokens": ocr_detail.get("raw_tokens", []),
+                        "ocr_pass_used": ocr_detail.get("pass_used"),
+                        "stage_path": "emergency_ocr_bypass",
+                        "timings_ms": {
+                            "stage1_vehicle_ms": stage1_ms,
+                            "stage2_plate_ms": stage2_ms,
+                            "stage3_ocr_ms": stage3_ms,
+                            "total_ms": total_ms,
+                        },
+                    }
                 plate_text = ocr_detail["plate_text"]
                 conf = float(ocr_detail["confidence"]) if plate_text is not None else 0.0
                 return {
@@ -218,7 +240,7 @@ class PerceptionPipeline:
 
         for det in detections:
             t2_start = time.perf_counter()
-            vehicle_crop, plate_crop, frame_plate_bbox = self.localize_plate_crop(
+            _, plate_crop, frame_plate_bbox = self.localize_plate_crop(
                 frame, det["bbox"]
             )
             stage2_ms += (time.perf_counter() - t2_start) * 1000.0
@@ -227,10 +249,35 @@ class PerceptionPipeline:
 
             t3_start = time.perf_counter()
             ocr_detail = self._run_ocr_detailed(plate_crop)
-            if ocr_detail["plate_text"] is None and plate_crop.shape != vehicle_crop.shape:
-                ocr_detail = self._run_ocr_detailed(vehicle_crop)
             stage3_ms += (time.perf_counter() - t3_start) * 1000.0
             last_ocr_detail = ocr_detail
+
+            if ocr_detail.get("is_emergency_text"):
+                total_ms = (time.perf_counter() - t_total_start) * 1000.0
+                return {
+                    "perception": {
+                        "is_emergency": True,
+                        "plate_text": None,
+                        "confidence": max(
+                            float(det["confidence"]),
+                            float(ocr_detail.get("confidence", 0.0)),
+                        ),
+                    },
+                    "detections": detections,
+                    "emergency_details": emergency_details,
+                    "plate_bboxes": plate_bboxes_all,
+                    "plate_crop": plate_crop,
+                    "preprocessed_plate": ocr_detail.get("preprocessed_image"),
+                    "raw_ocr_tokens": ocr_detail.get("raw_tokens", []),
+                    "ocr_pass_used": ocr_detail.get("pass_used"),
+                    "stage_path": "emergency_ocr_bypass",
+                    "timings_ms": {
+                        "stage1_vehicle_ms": stage1_ms,
+                        "stage2_plate_ms": stage2_ms,
+                        "stage3_ocr_ms": stage3_ms,
+                        "total_ms": total_ms,
+                    },
+                }
 
             if ocr_detail["plate_text"] is not None:
                 total_ms = (time.perf_counter() - t_total_start) * 1000.0

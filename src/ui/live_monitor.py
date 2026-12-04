@@ -25,7 +25,12 @@ except ImportError:
     bidi_get_display = None
 
 from src.core import AccessDecision, GateController
-from src.perception import PerceptionPipeline, VehicleDetection, VehicleDetector
+from src.perception import (
+    PerceptionPipeline,
+    VehicleDetection,
+    VehicleDetector,
+    detect_emergency_keyword,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -303,11 +308,28 @@ class LiveGateMonitor:
                 plate_crop = PerceptionPipeline._extract_plate_candidate(vehicle_crop)
 
             if run_ocr and matched_decision is None:
-                plate_text, ocr_conf = pipeline.ocr_reader.read_plate(plate_crop)
-                if plate_text is None and plate_crop.shape != vehicle_crop.shape:
-                    plate_text, ocr_conf = pipeline.ocr_reader.read_plate(vehicle_crop)
+                if hasattr(pipeline.ocr_reader, "read_plate_detailed"):
+                    ocr_detail = pipeline.ocr_reader.read_plate_detailed(plate_crop)
+                    plate_text = ocr_detail.get("plate_text")
+                    ocr_conf = float(ocr_detail.get("confidence", 0.0))
+                    is_em_text = bool(ocr_detail.get("is_emergency_text", False))
+                else:
+                    plate_text, ocr_conf = pipeline.ocr_reader.read_plate(plate_crop)
+                    is_em_text = bool(
+                        plate_text and detect_emergency_keyword(plate_text) is not None
+                    )
 
-                if plate_text is not None:
+                if is_em_text:
+                    matched_decision = self._evaluate_with_cooldown(
+                        "EMERGENCY",
+                        {
+                            "is_emergency": True,
+                            "plate_text": None,
+                            "confidence": max(float(det["confidence"]), float(ocr_conf)),
+                        },
+                    )
+                    matched_status = "GATE OPEN"
+                elif plate_text is not None:
                     matched_decision = self._evaluate_with_cooldown(
                         plate_text,
                         {
@@ -363,7 +385,8 @@ class LiveGateMonitor:
 
             tag = f"{det['class_name']} {det['confidence']:.2f}"
             if det["is_emergency"]:
-                tag = f"EMERGENCY ({tag})"
+                em_label = (det.get("emergency_type") or "EMERGENCY").upper()
+                tag = f"{em_label} ({tag})"
             label_y = max(20, y1 - 8)
             cv2.putText(
                 annotated,
@@ -433,14 +456,15 @@ class LiveGateMonitor:
             fill=COLOR_TEXT_WHITE,
         )
 
-        controls_hint = "[S] Snapshot  |  [O] Open Override  |  [Q] Quit"
-        hint_width = int(draw.textlength(controls_hint, font=self._font_info))
-        draw.text(
-            (max(16, width - hint_width - 16), 44),
-            controls_hint,
-            font=self._font_info,
-            fill=COLOR_TEXT_MUTED,
-        )
+        if width >= 720 and fps > 0.0:
+            controls_hint = "[S] Snapshot  |  [O] Open Override  |  [Q] Quit"
+            hint_width = int(draw.textlength(controls_hint, font=self._font_info))
+            draw.text(
+                (max(16, width - hint_width - 16), 44),
+                controls_hint,
+                font=self._font_info,
+                fill=COLOR_TEXT_MUTED,
+            )
 
         if snapshot_notice:
             notice_width = int(draw.textlength(snapshot_notice, font=self._font_info))

@@ -400,14 +400,24 @@ class DashboardCameraSession:
                 ocr_detail: dict[str, Any] = {}
                 matched_decision: AccessDecision | None = None
 
-                for vehicle_crop, plate_crop in plate_crops:
+                for det_idx, (_, plate_crop) in enumerate(plate_crops):
                     chosen_crop = plate_crop
                     ocr_detail = self._run_ocr_detailed(plate_crop)
-                    if (
-                        ocr_detail.get("plate_text") is None
-                        and plate_crop.shape != vehicle_crop.shape
-                    ):
-                        ocr_detail = self._run_ocr_detailed(vehicle_crop)
+
+                    if ocr_detail.get("is_emergency_text"):
+                        matched_decision = self._evaluate_with_cooldown(
+                            "EMERGENCY",
+                            {
+                                "is_emergency": True,
+                                "plate_text": None,
+                                "confidence": max(
+                                    float(detections[det_idx]["confidence"]),
+                                    float(ocr_detail.get("confidence", 0.0)),
+                                ),
+                            },
+                            cooldown_seconds,
+                        )
+                        break
 
                     plate_text = ocr_detail.get("plate_text")
                     if plate_text is not None:
@@ -515,30 +525,44 @@ class DashboardCameraSession:
                     stage3_ms = (time.perf_counter() - t3_start) * 1000.0
                     total_ms = (time.perf_counter() - t_total_start) * 1000.0
 
-                    plate_text = ocr_detail.get("plate_text")
-                    if plate_text is not None:
+                    if ocr_detail.get("is_emergency_text"):
                         decision = self._evaluate_with_cooldown(
-                            plate_text,
+                            "EMERGENCY",
                             {
-                                "is_emergency": False,
-                                "plate_text": plate_text,
+                                "is_emergency": True,
+                                "plate_text": None,
                                 "confidence": float(ocr_detail.get("confidence", 0.0)),
                             },
                             cooldown_seconds,
                         )
-                        status_label = (
-                            "GATE OPEN" if decision["action"] == "OPEN" else "ACCESS DENIED"
-                        )
-                        stage_msg = (
-                            f"Close-Up LPR: Plate '{decision['plate']}' -> "
-                            f"{decision['action']} ({decision['reason']})"
-                        )
+                        status_label = "GATE OPEN"
+                        stage_msg = "Close-Up OCR: Emergency marking detected -> OPEN"
                         updated_at = now
                     else:
-                        decision = prev_decision if holding_recent else None
-                        status_label = prev_status if holding_recent else "SCANNING..."
-                        stage_msg = "Close-Up LPR: Plate detected — awaiting clearer OCR read..."
-                        updated_at = prev_updated if holding_recent else now
+                        plate_text = ocr_detail.get("plate_text")
+                        if plate_text is not None:
+                            decision = self._evaluate_with_cooldown(
+                                plate_text,
+                                {
+                                    "is_emergency": False,
+                                    "plate_text": plate_text,
+                                    "confidence": float(ocr_detail.get("confidence", 0.0)),
+                                },
+                                cooldown_seconds,
+                            )
+                            status_label = (
+                                "GATE OPEN" if decision["action"] == "OPEN" else "ACCESS DENIED"
+                            )
+                            stage_msg = (
+                                f"Close-Up LPR: Plate '{decision['plate']}' -> "
+                                f"{decision['action']} ({decision['reason']})"
+                            )
+                            updated_at = now
+                        else:
+                            decision = prev_decision if holding_recent else None
+                            status_label = prev_status if holding_recent else "SCANNING..."
+                            stage_msg = "Close-Up LPR: Plate detected — awaiting clearer OCR read..."
+                            updated_at = prev_updated if holding_recent else now
 
                     with self._state_lock:
                         self._state.update(

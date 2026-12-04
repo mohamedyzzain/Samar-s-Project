@@ -50,6 +50,17 @@ EGYPTIAN_HEADER_WORDS: frozenset[str] = frozenset(
     }
 )
 
+# Normalized emergency vehicle markings in Arabic and English
+EMERGENCY_ARABIC_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "اسعاف",
+        "شرطه",
+        "مطافي",
+        "مطافئ",
+    }
+)
+EMERGENCY_LATIN_KEYWORDS: frozenset[str] = frozenset({"AMBULANCE", "POLICE"})
+
 
 def clean_plate_text(raw_text: str) -> str:
     """Strip diacritics and standardize Arabic letters and Arabic-Indic digits."""
@@ -72,6 +83,31 @@ def is_header_token(cleaned_text: str) -> bool:
     tokens = ["".join(_ARABIC_LETTER_RE.findall(tok)) for tok in cleaned_text.split()]
     non_empty = [t for t in tokens if t]
     return bool(non_empty) and all(t in EGYPTIAN_HEADER_WORDS for t in non_empty)
+
+
+def detect_emergency_keyword(raw_text: str) -> str | None:
+    """Return matched emergency vehicle keyword (Arabic or English), or None."""
+    if not raw_text:
+        return None
+
+    upper_text = str(raw_text).upper()
+    for latin_kw in EMERGENCY_LATIN_KEYWORDS:
+        if latin_kw in upper_text:
+            return latin_kw
+
+    cleaned = clean_plate_text(str(raw_text))
+    for tok in cleaned.split():
+        joined_tok = "".join(_ARABIC_LETTER_RE.findall(tok))
+        for ar_kw in EMERGENCY_ARABIC_KEYWORDS:
+            if ar_kw in joined_tok:
+                return ar_kw
+
+    joined_all = "".join(_ARABIC_LETTER_RE.findall(cleaned))
+    for ar_kw in EMERGENCY_ARABIC_KEYWORDS:
+        if ar_kw in joined_all:
+            return ar_kw
+
+    return None
 
 
 def format_plate_parts(letters: Sequence[str], digits: Sequence[str]) -> str:
