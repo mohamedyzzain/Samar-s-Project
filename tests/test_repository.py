@@ -116,3 +116,28 @@ def test_multithreaded_concurrent_writes(tmp_path: Path) -> None:
         assert not errors
         stats = repo.get_access_stats()
         assert stats["total_attempts"] == 50
+
+
+def test_register_resident_from_ocr_creates_and_deduplicates() -> None:
+    with GateRepository(":memory:") as repo:
+        first = repo.register_resident_from_ocr(
+            "مصر س ع ص 1631",
+            vehicle_model="Car",
+            confidence=0.84,
+        )
+        assert first["status"] == "created"
+        assert first["plate_number"] == "س ع ص ١٦٣١"
+        assert first["vehicle_model"] == "Car"
+        assert first["apartment_num"] == "Auto-OCR"
+
+        residents = repo.list_residents()
+        assert len(residents) == 1
+        assert repo.verify_resident("س ع ص ١٦٣١") is not None
+
+        dup = repo.register_resident_from_ocr("س ع ص ١٦٣١", vehicle_model="Car")
+        assert dup["status"] == "duplicate"
+        assert dup["resident_id"] == first["resident_id"]
+        assert len(repo.list_residents()) == 1
+
+        with pytest.raises(ValueError):
+            repo.register_resident_from_ocr("   ")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -571,33 +572,158 @@ def main() -> None:
                     "No residents registered yet. Add real resident vehicles below to authorize them at the gate."
                 )
 
-            with st.form("add_resident_form", clear_on_submit=True):
-                st.markdown("**Onboard New Resident**")
-                r1, r2 = st.columns(2)
-                new_name = r1.text_input("Full Name *")
-                new_apt = r2.text_input("Apartment / Villa # *", placeholder="e.g. D-22")
-                r3, r4 = st.columns(2)
-                raw_plate_in = r3.text_input("Egyptian Plate *", placeholder="e.g. أ ب ج 123")
-                new_model = r4.text_input("Vehicle Model", placeholder="e.g. Nissan Sunny")
-                new_phone = st.text_input("Phone", placeholder="010...")
+            st.markdown("**Onboard New Resident**")
+            reg_mode = st.radio(
+                "Registration Method",
+                ["📸 Upload Car Photo (Auto OCR)", "✍️ Manual Entry"],
+                horizontal=True,
+                key="resident_reg_mode",
+            )
 
-                norm_preview = normalize_plate_text(raw_plate_in)
-                if raw_plate_in.strip():
-                    st.caption(f"Normalized DB Format Preview: `{norm_preview or 'Invalid plate'}`")
-
-                if st.form_submit_button("➕ Add Resident", width="stretch"):
-                    try:
-                        repo.add_resident(
-                            name=new_name,
-                            plate_number=raw_plate_in,
-                            apartment_num=new_apt,
-                            phone=new_phone,
-                            vehicle_model=new_model,
+            if reg_mode == "📸 Upload Car Photo (Auto OCR)":
+                st.caption(
+                    "Upload a photo of the car or license plate — OCR extracts the plate and vehicle "
+                    "type and adds it directly to the database with no manual input."
+                )
+                reg_upload = st.file_uploader(
+                    "Upload car photo to auto-add to Residents DB",
+                    type=["jpg", "jpeg", "png", "bmp"],
+                    key="resident_auto_upload",
+                )
+                if reg_upload is not None:
+                    raw_bytes = reg_upload.getvalue()
+                    file_sig = hashlib.sha256(raw_bytes).hexdigest()
+                    if st.session_state.get("last_auto_reg_sig") != file_sig:
+                        frame = cv2.imdecode(
+                            np.frombuffer(raw_bytes, dtype=np.uint8),
+                            cv2.IMREAD_COLOR,
                         )
-                        st.success(f"Resident '{new_name}' registered with plate '{norm_preview}'.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Could not add resident: {exc}")
+                        if frame is None:
+                            st.session_state["last_auto_reg_sig"] = file_sig
+                            st.session_state["auto_reg_result"] = {
+                                "status": "error",
+                                "message": "Could not decode the uploaded image file.",
+                            }
+                        else:
+                            pipeline = get_cached_pipeline(plate_conf=plate_conf)
+                            pipeline.detector.plate_conf_threshold = float(plate_conf)
+                            with st.spinner("Detecting car, cropping plate & extracting OCR..."):
+                                detailed = pipeline.analyze_frame_detailed(frame)
+
+                            perception = detailed["perception"]
+                            detections = detailed["detections"]
+                            vehicle_label = (
+                                str(detections[0]["class_name"]).title()
+                                if detections
+                                else "Vehicle"
+                            )
+                            plate_text = perception.get("plate_text")
+                            ocr_conf = float(perception.get("confidence", 0.0))
+
+                            st.session_state["last_auto_reg_sig"] = file_sig
+                            if perception.get("is_emergency"):
+                                st.session_state["auto_reg_result"] = {
+                                    "status": "emergency",
+                                    "message": (
+                                        "Emergency vehicle detected — automatically bypassed at gates "
+                                        "and not added as a resident."
+                                    ),
+                                    "plate_crop": detailed.get("plate_crop"),
+                                    "preprocessed_plate": detailed.get("preprocessed_plate"),
+                                }
+                            elif not plate_text:
+                                st.session_state["auto_reg_result"] = {
+                                    "status": "no_plate",
+                                    "message": (
+                                        "Could not read a valid Egyptian license plate from this photo. "
+                                        "Try a clearer or closer photo."
+                                    ),
+                                    "plate_crop": detailed.get("plate_crop"),
+                                    "preprocessed_plate": detailed.get("preprocessed_plate"),
+                                    "raw_ocr_tokens": detailed.get("raw_ocr_tokens", []),
+                                }
+                            else:
+                                db_res = repo.register_resident_from_ocr(
+                                    plate_text,
+                                    vehicle_model=vehicle_label,
+                                    confidence=ocr_conf,
+                                )
+                                st.session_state["auto_reg_result"] = {
+                                    **db_res,
+                                    "vehicle_model": vehicle_label,
+                                    "confidence": ocr_conf,
+                                    "ocr_pass_used": detailed.get("ocr_pass_used"),
+                                    "plate_crop": detailed.get("plate_crop"),
+                                    "preprocessed_plate": detailed.get("preprocessed_plate"),
+                                }
+                                if db_res["status"] == "created":
+                                    st.rerun()
+
+                auto_res = st.session_state.get("auto_reg_result")
+                if auto_res is not None:
+                    res_status = auto_res.get("status")
+                    if res_status == "created":
+                        st.success(
+                            f"Added to database directly: **{auto_res['name']}** | "
+                            f"Plate: `{auto_res['plate_number']}` | "
+                            f"Vehicle: `{auto_res['vehicle_model']}` | "
+                            f"OCR Confidence: `{auto_res['confidence']:.1%}`"
+                        )
+                    elif res_status == "duplicate":
+                        st.info(
+                            f"Plate `{auto_res['plate_number']}` is already registered "
+                            f"(**#{auto_res['resident_id']} — {auto_res['name']}**)."
+                        )
+                    elif res_status == "emergency":
+                        st.warning(auto_res["message"])
+                    else:
+                        st.error(auto_res["message"])
+
+                    prev_crop = auto_res.get("plate_crop")
+                    prev_pre = auto_res.get("preprocessed_plate")
+                    if prev_crop is not None or prev_pre is not None:
+                        pc1, pc2 = st.columns(2)
+                        with pc1:
+                            if prev_crop is not None:
+                                st.image(
+                                    _bgr_to_rgb(prev_crop),
+                                    caption="Localized Plate Crop",
+                                    width="stretch",
+                                )
+                        with pc2:
+                            if prev_pre is not None:
+                                st.image(
+                                    _bgr_to_rgb(prev_pre),
+                                    caption=f"Preprocessed ({auto_res.get('ocr_pass_used') or 'OCR'})",
+                                    width="stretch",
+                                )
+            else:
+                with st.form("add_resident_form", clear_on_submit=True):
+                    r1, r2 = st.columns(2)
+                    new_name = r1.text_input("Full Name *")
+                    new_apt = r2.text_input("Apartment / Villa # *", placeholder="e.g. D-22")
+                    r3, r4 = st.columns(2)
+                    raw_plate_in = r3.text_input("Egyptian Plate *", placeholder="e.g. أ ب ج 123")
+                    new_model = r4.text_input("Vehicle Model", placeholder="e.g. Nissan Sunny")
+                    new_phone = st.text_input("Phone", placeholder="010...")
+
+                    norm_preview = normalize_plate_text(raw_plate_in)
+                    if raw_plate_in.strip():
+                        st.caption(f"Normalized DB Format Preview: `{norm_preview or 'Invalid plate'}`")
+
+                    if st.form_submit_button("➕ Add Resident", width="stretch"):
+                        try:
+                            repo.add_resident(
+                                name=new_name,
+                                plate_number=raw_plate_in,
+                                apartment_num=new_apt,
+                                phone=new_phone,
+                                vehicle_model=new_model,
+                            )
+                            st.success(f"Resident '{new_name}' registered with plate '{norm_preview}'.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not add resident: {exc}")
 
             if residents:
                 st.markdown("**Manage Existing Resident**")

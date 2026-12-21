@@ -414,6 +414,54 @@ class GateRepository:
             self.conn.commit()
             return int(cur.lastrowid or 0)
 
+    def register_resident_from_ocr(
+        self,
+        plate_number: str,
+        *,
+        vehicle_model: str = "",
+        confidence: float = 0.0,
+        source_note: str = "Auto-OCR",
+    ) -> dict[str, Any]:
+        """Auto-register a resident directly from OCR-extracted plate data with no manual input."""
+        normalized_plate = normalize_plate_text(plate_number)
+        if not normalized_plate:
+            raise ValueError("OCR output does not contain a valid Egyptian plate.")
+
+        with self._lock:
+            existing_rows = self.conn.execute(
+                "SELECT id, name, plate_number, is_active FROM Residents ORDER BY id"
+            ).fetchall()
+            for res_id, name, stored_plate, is_active in existing_rows:
+                stored_norm = normalize_plate_text(stored_plate) or stored_plate
+                if stored_plate == normalized_plate or stored_norm == normalized_plate:
+                    return {
+                        "status": "duplicate",
+                        "resident_id": int(res_id),
+                        "plate_number": stored_plate,
+                        "name": name,
+                        "is_active": bool(is_active),
+                    }
+
+            auto_name = f"Resident {normalized_plate}"
+            auto_model = vehicle_model.strip() or "Vehicle"
+            cur = self.conn.execute(
+                """
+                INSERT INTO Residents (name, plate_number, apartment_num, phone, vehicle_model, is_active)
+                VALUES (?, ?, ?, '', ?, 1)
+                """,
+                (auto_name, normalized_plate, source_note.strip() or "Auto-OCR", auto_model),
+            )
+            self.conn.commit()
+            return {
+                "status": "created",
+                "resident_id": int(cur.lastrowid or 0),
+                "plate_number": normalized_plate,
+                "name": auto_name,
+                "vehicle_model": auto_model,
+                "apartment_num": source_note.strip() or "Auto-OCR",
+                "confidence": float(confidence),
+            }
+
     def update_resident(
         self,
         resident_id: int,
